@@ -50,7 +50,7 @@ from ..objects import ACQ_ORDER_FIELD, TILT_INDEX_FIELD, TS_ID_FIELD, getTiltSer
 
 logger = logging.getLogger(__name__)
 
-INIT_CHOICES = ['lifted', 'uniform']
+INIT_CHOICES = ['lifted', 'uniform', 'backprojected']
 SCORE_ATTRS = ('_score', '_cryoloScore', '_topazScore', '_xmipp_zScore')
 
 
@@ -125,15 +125,19 @@ class ParapickProtLocalize(EMProtocol, ProtTomoBase):
                       validators=[params.Positive],
                       help='Values below 1 prune components supported by fewer than 1 - alpha '
                            'effective picks.')
-        form.addParam('overcompleteFactor', params.FloatParam, default=4.0,
+        form.addParam('overcompleteFactor', params.FloatParam, default=-1.0,
                       expertLevel=params.LEVEL_ADVANCED,
                       label='Overcomplete factor',
-                      help='Initial components per pick of the most crowded tilt image.')
+                      help='Initial components per pick of the most crowded tilt image. '
+                           'Negative: automatic, 1 with the backprojected initialization '
+                           '(which places them where the picks agree, so spare ones only '
+                           'take picks from the particles) and 4 otherwise.')
         form.addParam('sigma', params.FloatParam, default=0.0,
                       expertLevel=params.LEVEL_ADVANCED,
                       label='Initial sigma (Å)',
                       help='Initial standard deviation of the model. 0 uses the particle '
-                           'radius. Values well above the distance between particles merge '
+                           'radius (with the backprojected initialization, its tolerance). '
+                           'Values well above the distance between particles merge '
                            'neighbours and lose most of them.')
         form.addParam('backgroundFraction', params.FloatParam, default=0.1,
                       label='Background fraction',
@@ -147,7 +151,19 @@ class ParapickProtLocalize(EMProtocol, ProtTomoBase):
                       expertLevel=params.LEVEL_ADVANCED,
                       label='Initialization',
                       help='lifted: back-project the picks of the least tilted image at random '
-                           'depths. uniform: random positions in the volume.')
+                           'depths. uniform: random positions in the volume. backprojected: '
+                           'the positions that the picks of most tilt images agree on, for '
+                           'picks with many false positives on each tilt image, as those of '
+                           '"parapick - template matching"; the initial sigma is then set '
+                           'from the density of the picks unless given.')
+        form.addParam('usePickScores', params.BooleanParam, default=False,
+                      label='Use the scores of the picks?',
+                      help='Also model the score that the picker gave each pick: a pick with '
+                           'a low score is more likely to be a false positive, by as much as '
+                           'the picks of its tilt image show. Recommended for picks kept '
+                           'down to a level where most are false, as the peaks of '
+                           '"parapick - template matching". It needs picks with scores and '
+                           'a background fraction above 0.')
         form.addParam('maxIterations', params.IntParam, default=500,
                       expertLevel=params.LEVEL_ADVANCED, label='Maximum iterations')
         form.addParam('tolerance', params.FloatParam, default=0.1,
@@ -466,13 +482,17 @@ class ParapickProtLocalize(EMProtocol, ProtTomoBase):
                 '--write-assignments',
                 '--assignment-threshold', self.assignmentThreshold.get(),
                 '--alpha', self.alpha.get(),
-                '--overcomplete-factor', self.overcompleteFactor.get(),
                 '--init', INIT_CHOICES[self.init.get()],
                 '--max-iterations', self.maxIterations.get(),
                 '--tolerance', self.tolerance.get(),
                 '--annealing', self.annealing.get(),
                 '--seed', self.seed.get()]
-        args += ['--sigma', self._getInitialSigma()]
+        if self.overcompleteFactor.get() > 0:
+            args += ['--overcomplete-factor', self.overcompleteFactor.get()]
+        if self.usePickScores.get():
+            args += ['--use-pick-scores']
+        if INIT_CHOICES[self.init.get()] != 'backprojected' or self.sigma.get() > 0:
+            args += ['--sigma', self._getInitialSigma()]
         if self.backgroundFraction.get() > 0:
             args += ['--background-fraction', self.backgroundFraction.get()]
         else:
@@ -506,6 +526,12 @@ class ParapickProtLocalize(EMProtocol, ProtTomoBase):
             errors.append('None of the picked micrographs could be matched to a tilt image. '
                           'Micrographs must come from "parapick - unstack tilt-series" or be '
                           'named <tsId>_<index>.')
+        if self.usePickScores.get():
+            if self.backgroundFraction.get() <= 0:
+                errors.append('The scores of the picks can only be used with a background '
+                              'fraction above 0.')
+            if self._getScore(self.inputCoordinates.get().getFirstItem()) is None:
+                errors.append('The picks have no score to use.')
         tomograms = self.inputTomograms.get()
         if tomograms is not None and not set(tomograms.getTSIds()) & set(tsSet.getTSIds()):
             errors.append('No tomogram matches the tsId of a tilt-series.')

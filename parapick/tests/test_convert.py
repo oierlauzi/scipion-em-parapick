@@ -185,3 +185,22 @@ class TestStar(unittest.TestCase):
                         'TS_01\t1.5\t-2.0\t30.25\t0.9\t36.0\t4\n')
             particles = star.readParticlesStar(fn)
             self.assertEqual(particles[0], star.Particle('TS_01', 4, 1.5, -2.0, 30.25, 0.9, 36.0))
+
+    def test_particles_round_trip(self):
+        """ Particles written for "match-particles" are read back the same. """
+        particles = [star.Particle('TS_01', 4, 1.5, -2.0, 30.25, None, None),
+                     star.Particle('TS_02', 1, -100.0, 0.0, 7.0, None, None)]
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, 'particles.star')
+            star.writeParticlesStar(fn, particles)
+            self.assertEqual(star.readParticlesStar(fn), particles)
+            scored = [p._replace(score=0.5 * i) for i, p in enumerate(particles)]
+            star.writeParticlesStar(fn, scored)
+            self.assertEqual(star.readParticlesStar(fn), scored)
+
+    def test_noise_threshold(self):
+        from parapick.protocols import ParapickProtMatchParticles
+        rng = np.random.default_rng(0)
+        scores = np.concatenate([rng.normal(7.0, 1.0, 2000), rng.uniform(10.0, 20.0, 300)])
+        self.assertAlmostEqual(ParapickProtMatchParticles.noiseThreshold(scores), 9.75, delta=0.4)
+        self.assertEqual(ParapickProtMatchParticles.noiseThreshold([]), 0.0)

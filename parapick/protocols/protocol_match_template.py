@@ -50,7 +50,8 @@ logger = logging.getLogger(__name__)
 
 PIXEL_SIZE_TOLERANCE = 0.01
 SAMPLING_CHOICES = ['default', 'fast']
-SCORE_CHOICES = ['zscore', 'mip']
+SCORE_CHOICES = ['zscore', 'mip', 'average']
+IMAGE_SCORES = ('mip', 'average')  # Normalised over the image: no threshold, a number of peaks
 
 
 class ParapickMatchTemplateOutputs(Enum):
@@ -160,15 +161,27 @@ class ParapickProtMatchTemplate(EMProtocol):
                            'the orientations at each pixel), thresholded for the false '
                            'positives per image. mip: the best correlation normalised over the '
                            'image, which keeps the signal of particles that correlate at every '
-                           'orientation, as on low-dose binned tilt images; needs "Peaks per '
-                           'tilt image". Changing the picking and continuing only picks the '
-                           'peaks again from the results.')
+                           'orientation, as on low-dose binned tilt images. average: the '
+                           'correlation averaged over the orientations, normalised over the '
+                           'image; on such tilt images it finds more particles than mip, whose '
+                           'maximum over the orientations is mostly noise. mip and average '
+                           'need "Peaks per tilt image". Changing the picking and continuing '
+                           'only picks the peaks again from the results.')
         form.addParam('peaksPerTilt', params.IntParam, default=-1,
                       label='Peaks per tilt image',
                       help='Keep the N best peaks of each tilt image instead of thresholding '
                            'them (a few times the particles expected per image; localize '
                            'tolerates false positives). Negative: threshold for the false '
                            'positives per image (zscore only).')
+        form.addParam('previousRun', params.PointerParam,
+                      pointerClass='ParapickProtMatchTemplate', allowsNull=True,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label='Reuse the searches of',
+                      help='A finished run of this protocol with the same input and search '
+                           'parameters. Its tilt images and searches are linked instead of '
+                           'made again, and only the peaks are picked, with the peak score '
+                           'and the number of peaks of this run: to compare ways of picking '
+                           'without searching again. That run must be kept.')
         form.addParam('orientationBatchSize', params.IntParam, default=-1,
                       expertLevel=params.LEVEL_ADVANCED,
                       label='Orientation batch size',
@@ -210,6 +223,7 @@ class ParapickProtMatchTemplate(EMProtocol):
     def convertInputStep(self):
         """ Write the tilt images as micrographs, the template, and the geometry with
         the CTF and the dose of each tilt. """
+        self._linkPreviousRun()
         tsSet = self.inputTiltSeries.get()
         ctfs = TiltCtfLookup(self.inputCtfs.get())
         tomograms = self._getTomogramsDict()
@@ -289,6 +303,50 @@ class ParapickProtMatchTemplate(EMProtocol):
         self._defineSourceRelation(self.inputTemplate, coordSet)
 
     # --------------------------- UTILS functions ----------------------------
+    SEARCH_PARAMS = ('particleDiameter', 'thickness', 'symmetry', 'energyFilter', 'binning',
+                     'sampling', 'maxTilts', 'batchSize')
+    SEARCH_INPUTS = ('inputTiltSeries', 'inputCtfs', 'inputTemplate', 'inputTomograms')
+    SEARCH_FOLDERS = ('results', 'binned')  # Of a batch: what a search leaves and needs
+
+    def _linkPreviousRun(self):
+        """ Link the tilt images and the searches of the run to reuse, file by file: nothing
+        is written in that run, and ParaPick only picks the peaks of the tilts searched. """
+        previous = self.previousRun.get()
+        if previous is None:
+            return
+        source = os.path.abspath(previous._getExtraPath())
+        makePath(self._getExtraPath())
+        mics = self._getExtraPath(self.MIC_FOLDER)
+        if not os.path.lexists(mics):
+            os.symlink(os.path.join(source, self.MIC_FOLDER), mics)
+        linked = 0
+        for batch in sorted(os.listdir(source)):
+            if not batch.startswith('batch_'):
+                continue
+            for folder in self.SEARCH_FOLDERS:
+                folderFn = os.path.join(source, batch, folder)
+                if not os.path.isdir(folderFn):
+                    continue
+                makePath(self._getExtraPath(batch, folder))
+                for name in os.listdir(folderFn):
+                    target = self._getExtraPath(batch, folder, name)
+                    if not name.endswith('.log') and not os.path.lexists(target):
+                        os.symlink(os.path.join(folderFn, name), target)
+                        linked += 1
+        logger.info('Linked %d files of the searches of %s' % (linked, previous.getRunName()))
+
+    def _previousRunDifferences(self):
+        """ What keeps the searches of the run to reuse from being those of this run. """
+        previous = self.previousRun.get()
+        differences = [self.getParam(name).getLabel() for name in self.SEARCH_PARAMS
+                       if getattr(self, name).get() != getattr(previous, name).get()]
+        for name in self.SEARCH_INPUTS:
+            mine, theirs = getattr(self, name).get(), getattr(previous, name).get()
+            if (mine is None) != (theirs is None) or (
+                    mine is not None and mine.getObjId() != theirs.getObjId()):
+                differences.append(self.getParam(name).getLabel())
+        return differences
+
     def _getSearchedTsIds(self):
         tsIds = set(self.inputTiltSeries.get().getTSIds())
         return tsIds & set(self.inputCtfs.get().getTSIds())
@@ -426,8 +484,20 @@ class ParapickProtMatchTemplate(EMProtocol):
             errors.append('Leopard-EM is not installed for ParaPick. Install it with: '
                           'scipion3 installb %s-%s'
                           % (PARAPICK_LEOPARD, Plugin.getActiveVersion() or DEFAULT_VERSION))
-        if SCORE_CHOICES[self.score.get()] == 'mip' and self.peaksPerTilt.get() <= 0:
-            errors.append('The mip score needs "Peaks per tilt image".')
+        score = SCORE_CHOICES[self.score.get()]
+        if score in IMAGE_SCORES and self.peaksPerTilt.get() <= 0:
+            errors.append('The %s score needs "Peaks per tilt image".' % score)
+        previous = self.previousRun.get()
+        if previous is not None:
+            if previous.getObjId() == self.getObjId():
+                errors.append('A run cannot reuse its own searches.')
+            elif not previous.isFinished():
+                errors.append('The run to reuse the searches of has not finished.')
+            else:
+                differences = self._previousRunDifferences()
+                if differences:
+                    errors.append('The searches of %s cannot be reused, since these differ: %s.'
+                                  % (previous.getRunName(), ', '.join(differences)))
         diameter = self.particleDiameter.get()
         if diameter is None or diameter <= 0:
             errors.append('Please, provide the particle diameter.')

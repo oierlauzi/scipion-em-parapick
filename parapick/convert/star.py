@@ -120,6 +120,25 @@ def writePicksStar(path, picks, pixelSize):
         _writeLoop(f, 'picks', columns, rows)
 
 
+def writeParticlesStar(path, particles):
+    """ Write 3D particles (centred Å) for ParaPick: ``particles`` are ``Particle`` tuples.
+    Scores are written only if every particle has one. """
+    particles = list(particles)
+    withScores = bool(particles) and all(p.score is not None for p in particles)
+    columns = ['rlnTomoName', 'rlnCenteredCoordinateXAngst', 'rlnCenteredCoordinateYAngst',
+               'rlnCenteredCoordinateZAngst', 'ppkParticleId']
+    if withScores:
+        columns.append('rlnAutopickFigureOfMerit')
+    rows = []
+    for p in particles:
+        row = [p.tsId, float(p.x), float(p.y), float(p.z), int(p.particleId)]
+        if withScores:
+            row.append(float(p.score))
+        rows.append(row)
+    with open(path, 'w') as f:
+        _writeLoop(f, 'particles', columns, rows)
+
+
 # ------------------------------------------------------------------------- reading
 def readStarBlocks(path):
     """ Read every block of a STAR file as ``{name: [ {label: str} ]}``. Key-value
