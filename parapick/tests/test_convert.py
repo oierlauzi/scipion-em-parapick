@@ -202,5 +202,10 @@ class TestStar(unittest.TestCase):
         from parapick.protocols import ParapickProtMatchParticles
         rng = np.random.default_rng(0)
         scores = np.concatenate([rng.normal(7.0, 1.0, 2000), rng.uniform(10.0, 20.0, 300)])
-        self.assertAlmostEqual(ParapickProtMatchParticles.noiseThreshold(scores), 9.75, delta=0.4)
+        self.assertAlmostEqual(ParapickProtMatchParticles.noiseThreshold(scores), 9.5, delta=0.4)
         self.assertEqual(ParapickProtMatchParticles.noiseThreshold([]), 0.0)
+        # It does not depend on how many particles there are
+        noise = rng.normal(7.0, 0.8, 2000)
+        for abundance in (0, 200, 800, 1600):
+            scores = np.concatenate([noise, rng.normal(13.0, 1.5, abundance)])
+            self.assertAlmostEqual(ParapickProtMatchParticles.noiseThreshold(scores), 9.0, delta=0.4)

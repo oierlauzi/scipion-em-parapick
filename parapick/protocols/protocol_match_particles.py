@@ -35,6 +35,7 @@ from pyworkflow import BETA
 from pyworkflow.object import Float, Integer
 from pyworkflow.protocol.constants import STEPS_PARALLEL
 from pyworkflow.utils import cleanPath, makePath
+from scipy.stats import gaussian_kde
 from tomo.constants import CENTER_GRAVITY
 from tomo.objects import (Coordinate3D, SetOfCoordinates3D, SetOfTiltSeriesCoordinates,
                           SetOfTomograms, TiltSeriesCoordinate)
@@ -135,8 +136,10 @@ class ParapickProtMatchParticles(EMProtocol, ProtTomoBase):
                       help='Keep the particles whose match is at least this many standard '
                            'deviations of the noise. Positions with no particle score the '
                            'best of millions of orientations and shifts of noise (about 6-7). '
-                           'Negative: automatic, 2.5 deviations above the scores of each '
-                           'tilt-series, most of which are noise. 0: keep all.')
+                           'Negative: automatic, 2.5 deviations above the noise of each '
+                           'tilt-series, taken from its own scores (their main peak). '
+                           '0: keep all, e.g. to score them again with a finer resolution '
+                           'and a shorter search range in a second run.')
         form.addParam('topN', params.IntParam, default=-1,
                       expertLevel=params.LEVEL_ADVANCED,
                       label='Particles per tilt-series',
@@ -267,12 +270,28 @@ class ParapickProtMatchParticles(EMProtocol, ProtTomoBase):
 
     @staticmethod
     def noiseThreshold(scores, sigmas=2.5):
-        """ Score above which a position is unlikely to hold no particle: most scores are
-        those of noise, described by their median and the spread of their lower half. """
+        """ Score above which a position is unlikely to hold no particle, as noise_threshold of
+        ParaPick: the scores of noise make the main peak of the distribution, described by its
+        position and its width below it, which do not depend on how many particles there are. """
+        scores = np.asarray(scores, dtype=float)
         if not len(scores):
             return 0.0
-        median = float(np.median(scores))
-        return median + sigmas * (median - float(np.percentile(scores, 15.865)))
+        if len(scores) < 3 or np.ptp(scores) == 0:
+            return float(np.median(scores))
+        grid = np.linspace(scores.min(), scores.max(), 512)
+        peak = float(grid[np.argmax(gaussian_kde(scores)(grid))])
+
+        def widthBelow(center):
+            return float(np.sqrt(np.mean((scores[scores <= center] - center) ** 2)))
+
+        width = widthBelow(peak)
+        for _ in range(20):  # The top of a peak is flat: center it on its scores
+            center = float(np.median(scores[np.abs(scores - peak) <= 2 * width]))
+            shift, peak = abs(center - peak), center
+            width = widthBelow(peak)
+            if shift <= 1e-3 * width:
+                break
+        return peak + sigmas * width
 
     def _getInputPath(self, *paths):
         return self._getExtraPath(self.INPUT_FOLDER, *paths)
